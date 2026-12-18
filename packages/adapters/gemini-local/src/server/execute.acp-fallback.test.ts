@@ -1,38 +1,49 @@
+import fs from "node:fs/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
+  processHooks,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
   executeGeminiAcp,
   readPaperclipRuntimeSkillEntries,
   resolveAdapterExecutionTargetCommandForLogs,
   runAdapterExecutionTargetProcess,
-} = vi.hoisted(() => ({
-  ensureAdapterExecutionTargetCommandResolvable: vi.fn(async () => undefined),
-  ensureAdapterExecutionTargetRuntimeCommandInstalled: vi.fn(async () => undefined),
-  executeGeminiAcp: vi.fn(async () => {
-    throw new Error('Transform failed with 1 error: execute.ts:818:0: ERROR: Unexpected "<<"');
-  }),
-  readPaperclipRuntimeSkillEntries: vi.fn(async () => []),
-  resolveAdapterExecutionTargetCommandForLogs: vi.fn(async () => "gemini"),
-  runAdapterExecutionTargetProcess: vi.fn(async () => ({
-    exitCode: 0,
-    signal: null,
-    timedOut: false,
-    stdout: [
-      JSON.stringify({ type: "init", session_id: "gemini-session-1" }),
-      JSON.stringify({ type: "message", role: "assistant", content: "hello" }),
-      JSON.stringify({
-        type: "result",
-        status: "success",
-        stats: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 },
-      }),
-    ].join("\n"),
-    stderr: "",
-    pid: 123,
-    startedAt: new Date().toISOString(),
-  })),
-}));
+} = vi.hoisted(() => {
+  const processHooks: {
+    beforeProcess: null | ((args: unknown[]) => Promise<void>);
+  } = { beforeProcess: null };
+  return {
+    processHooks,
+    ensureAdapterExecutionTargetCommandResolvable: vi.fn(async () => undefined),
+    ensureAdapterExecutionTargetRuntimeCommandInstalled: vi.fn(async () => undefined),
+    executeGeminiAcp: vi.fn(async () => {
+      throw new Error('Transform failed with 1 error: execute.ts:818:0: ERROR: Unexpected "<<"');
+    }),
+    readPaperclipRuntimeSkillEntries: vi.fn(async () => []),
+    resolveAdapterExecutionTargetCommandForLogs: vi.fn(async () => "gemini"),
+    runAdapterExecutionTargetProcess: vi.fn(async (...args: unknown[]) => {
+      await processHooks.beforeProcess?.(args);
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: [
+          JSON.stringify({ type: "init", session_id: "gemini-session-1" }),
+          JSON.stringify({ type: "message", role: "assistant", content: "hello" }),
+          JSON.stringify({
+            type: "result",
+            status: "success",
+            stats: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 },
+          }),
+        ].join("\n"),
+        stderr: "",
+        pid: 123,
+        startedAt: new Date().toISOString(),
+      };
+    }),
+  };
+});
 
 vi.mock("./acp.js", () => ({
   createGeminiAcpExecutor: () => executeGeminiAcp,
@@ -41,7 +52,9 @@ vi.mock("./acp.js", () => ({
   resolveGeminiExecutionEngineForRun: async (ctx: { config: Record<string, unknown> }) =>
     ctx.config.engine === "acp"
       ? { engine: "acp", explicit: true }
-      : { engine: "acp", explicit: false },
+      : ctx.config.engine === "cli"
+        ? { engine: "cli", explicit: true }
+        : { engine: "acp", explicit: false },
 }));
 
 vi.mock("@paperclipai/adapter-utils/execution-target", async () => {
@@ -97,6 +110,7 @@ function buildContext(config: Record<string, unknown> = {}) {
 describe("gemini_local ACP startup fallback", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    processHooks.beforeProcess = null;
   });
 
   it("falls back to Gemini CLI when auto-selected ACP fails before execution starts", async () => {
@@ -124,5 +138,38 @@ describe("gemini_local ACP startup fallback", () => {
     await expect(execute(ctx as never)).rejects.toThrow('Unexpected "<<"');
 
     expect(runAdapterExecutionTargetProcess).not.toHaveBeenCalled();
+  });
+
+  it("passes Paperclip MCP connections to the direct Gemini CLI run", async () => {
+    let settingsPath: string | null = null;
+    processHooks.beforeProcess = async (args) => {
+      const options = args[4] as { env: Record<string, string> };
+      settingsPath = options.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH;
+      expect(settingsPath).toBeTruthy();
+      const settings = JSON.parse(await fs.readFile(settingsPath!, "utf8"));
+      expect(settings.mcp.allowed).toEqual(["paperclip-neuralnext-engage-media-aaaaaaaa"]);
+      expect(settings.mcpServers["paperclip-neuralnext-engage-media-aaaaaaaa"]).toEqual({
+        type: "http",
+        url: "https://media.example.test/mcp",
+        headers: { Authorization: "Bearer scoped-test-token" },
+      });
+    };
+    const ctx = buildContext({ engine: "cli" });
+    Object.assign(ctx, {
+      runtimeMcp: {
+        getServers: () => [{
+          name: "NeuralNext Engage Media",
+          url: "https://media.example.test/mcp",
+          token: "scoped-test-token",
+          connectionId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        }],
+      },
+    });
+
+    const result = await execute(ctx as never);
+
+    expect(result.exitCode).toBe(0);
+    expect(settingsPath).toBeTruthy();
+    await expect(fs.access(settingsPath!)).rejects.toThrow();
   });
 });
