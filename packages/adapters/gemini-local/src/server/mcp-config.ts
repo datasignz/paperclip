@@ -10,21 +10,30 @@ export interface GeminiMcpSettingsArtifact {
 
 export interface PaperclipGeminiMcpSettings {
   mcp: { allowed: string[] };
-  mcpServers: Record<string, {
-    type: "http";
-    url: string;
-    headers: { Authorization: string };
-  }>;
+  mcpServers: Record<
+    string,
+    {
+      type: "http";
+      url: string;
+      headers: { Authorization: string };
+    }
+  >;
 }
 
 function normalizeServerName(value: string): string {
-  return value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "server";
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48) || "server";
 }
 
 function buildGeminiServerNames(servers: AdapterRuntimeMcpServer[]): string[] {
   const usedNames = new Set<string>();
   return servers.map((server, index) => {
-    const connectionSuffix = server.connectionId.replace(/[^a-z0-9]/gi, "").slice(0, 8) || String(index + 1);
+    const connectionSuffix =
+      server.connectionId.replace(/[^a-z0-9]/gi, "").slice(0, 8) || String(index + 1);
     const baseName = `paperclip-${normalizeServerName(server.name)}-${connectionSuffix}`;
     let name = baseName;
     let suffix = 2;
