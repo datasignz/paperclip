@@ -58,6 +58,7 @@ import {
   parseGeminiJsonl,
 } from "./parse.js";
 import { firstNonEmptyLine } from "./utils.js";
+import { writePaperclipGeminiMcpSettings } from "./mcp-config.js";
 import {
   createGeminiAcpExecutor,
   formatGeminiAcpFallbackMessage,
@@ -345,11 +346,19 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   let remoteSkillsDir: string | null = null;
   let localSkillsDir: string | null = null;
   let remoteRuntimeRootDir: string | null = null;
+  let geminiMcpSettingsDir: string | null = null;
+  let geminiMcpSettingsPath: string | null = null;
+  const runtimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
   let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
 
   if (executionTargetIsRemote) {
     try {
       localSkillsDir = await buildGeminiSkillsDir(config);
+      if (runtimeMcpServers.length > 0) {
+        const runtimeMcpSettings = await writePaperclipGeminiMcpSettings(runtimeMcpServers);
+        geminiMcpSettingsDir = runtimeMcpSettings.directory;
+        geminiMcpSettingsPath = runtimeMcpSettings.filePath;
+      }
       await onLog(
         "stdout",
         `[paperclip] Syncing workspace and Gemini runtime assets to ${describeAdapterExecutionTarget(executionTarget)}.\n`,
@@ -364,11 +373,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         detectCommand: command,
         onProgress: (line) => onLog("stdout", line),
         onRuntimeProgress: ctx.onRuntimeProgress,
-        assets: [{
-          key: "skills",
-          localDir: localSkillsDir,
-          followSymlinks: true,
-        }],
+        assets: [
+          {
+            key: "skills",
+            localDir: localSkillsDir,
+            followSymlinks: true,
+          },
+          ...(geminiMcpSettingsDir
+            ? [{ key: "mcp-settings", localDir: geminiMcpSettingsDir }]
+            : []),
+        ],
       });
       restoreRemoteWorkspace = () =>
         preparedExecutionTargetRuntime.restoreWorkspace((line) => onLog("stdout", line));
@@ -387,6 +401,14 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         executionCwd: effectiveExecutionCwd,
       });
       remoteRuntimeRootDir = preparedExecutionTargetRuntime.runtimeRootDir;
+      if (geminiMcpSettingsDir) {
+        const remoteMcpSettingsDir = preparedExecutionTargetRuntime.assetDirs["mcp-settings"];
+        if (!remoteMcpSettingsDir) {
+          throw new Error("Could not prepare run-scoped Gemini MCP settings for the remote execution target.");
+        }
+        geminiMcpSettingsPath = path.posix.join(remoteMcpSettingsDir, "settings.json");
+        env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = geminiMcpSettingsPath;
+      }
       const managedHome = adapterExecutionTargetUsesManagedHome(executionTarget);
       const managedRemoteHomeDir =
         managedHome && preparedExecutionTargetRuntime.runtimeRootDir
@@ -449,6 +471,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       await Promise.allSettled([
         restoreRemoteWorkspace?.(),
         localSkillsDir ? fs.rm(path.dirname(localSkillsDir), { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
+        geminiMcpSettingsDir ? fs.rm(geminiMcpSettingsDir, { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
       ]);
       throw error;
     }
@@ -514,6 +537,9 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     notes.push("Set headless terminal/browser env so Gemini fails fast instead of opening interactive auth or color prompts.");
     if (executionTargetIsRemote) {
       notes.push("Set GEMINI_CLI_TRUST_WORKSPACE=true for remote headless execution.");
+    }
+    if (runtimeMcpServers.length > 0) {
+      notes.push(`Added ${runtimeMcpServers.length} Paperclip-managed MCP server(s) to a run-scoped Gemini CLI settings file.`);
     }
     if (!instructionsFilePath) return notes;
     if (instructionsPrefix.length > 0) {
@@ -586,6 +612,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   };
 
   const runAttempt = async (resumeSessionId: string | null) => {
+    if (!executionTargetIsRemote && runtimeMcpServers.length > 0 && !geminiMcpSettingsPath) {
+      const runtimeMcpSettings = await writePaperclipGeminiMcpSettings(runtimeMcpServers);
+      geminiMcpSettingsDir = runtimeMcpSettings.directory;
+      geminiMcpSettingsPath = runtimeMcpSettings.filePath;
+      env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = geminiMcpSettingsPath;
+    }
     const args = buildArgs(resumeSessionId);
     const invocationEnv = buildGeminiHeadlessEnv(env);
     const invocationRuntimeEnv = buildGeminiRuntimeEnv(env);
@@ -754,6 +786,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       paperclipBridge?.stop(),
       restoreRemoteWorkspace?.(),
       localSkillsDir ? fs.rm(path.dirname(localSkillsDir), { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
+      geminiMcpSettingsDir ? fs.rm(geminiMcpSettingsDir, { recursive: true, force: true }).catch(() => undefined) : Promise.resolve(),
     ]);
   }
 }
