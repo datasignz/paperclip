@@ -8,6 +8,15 @@ export interface GeminiMcpSettingsArtifact {
   filePath: string;
 }
 
+export interface PaperclipGeminiMcpSettings {
+  mcp: { allowed: string[] };
+  mcpServers: Record<string, {
+    type: "http";
+    url: string;
+    headers: { Authorization: string };
+  }>;
+}
+
 function normalizeServerName(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "server";
 }
@@ -30,7 +39,7 @@ function buildGeminiServerNames(servers: AdapterRuntimeMcpServer[]): string[] {
 
 export function buildPaperclipGeminiMcpSettings(
   servers: AdapterRuntimeMcpServer[],
-): Record<string, unknown> {
+): PaperclipGeminiMcpSettings {
   if (servers.length === 0) {
     throw new Error("At least one Paperclip-managed MCP server is required.");
   }
@@ -42,7 +51,7 @@ export function buildPaperclipGeminiMcpSettings(
   }
 
   const names = buildGeminiServerNames(servers);
-  const mcpServers: Record<string, unknown> = {};
+  const mcpServers: PaperclipGeminiMcpSettings["mcpServers"] = {};
   servers.forEach((server, index) => {
     mcpServers[names[index]] = {
       type: "http",
