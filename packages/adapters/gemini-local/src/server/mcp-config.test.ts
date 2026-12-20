@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AdapterRuntimeMcpServer } from "@paperclipai/adapter-utils";
 import {
@@ -52,16 +54,20 @@ describe("Paperclip-managed Gemini MCP settings", () => {
     });
   });
 
-  it("stores settings in a run-scoped file with owner-only permissions", async () => {
-    const artifact = await writePaperclipGeminiMcpSettings([server()]);
-    tempDirs.push(artifact.directory);
+  it("stores settings under the supplied run workspace with owner-only permissions", async () => {
+    const workspaceDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-mcp-workspace-"));
+    tempDirs.push(workspaceDir);
 
+    const artifact = await writePaperclipGeminiMcpSettings([server()], workspaceDir);
     const parsed = JSON.parse(await fs.readFile(artifact.filePath, "utf8"));
-    const stat = await fs.stat(artifact.filePath);
+    const directoryStat = await fs.stat(artifact.directory);
+    const fileStat = await fs.stat(artifact.filePath);
 
+    expect(path.dirname(artifact.directory)).toBe(workspaceDir);
     expect(parsed.mcpServers["paperclip-neuralnext-media-engine-12345678"].headers.Authorization)
       .toBe("Bearer test-secret-token");
-    expect(stat.mode & 0o777).toBe(0o600);
+    expect(directoryStat.mode & 0o777).toBe(0o700);
+    expect(fileStat.mode & 0o777).toBe(0o600);
   });
 
   it("fails closed when a runtime server has no token", () => {
