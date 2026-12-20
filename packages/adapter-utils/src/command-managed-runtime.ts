@@ -69,7 +69,8 @@ const REMOTE_WRITE_SINGLE_STREAM_MAX_BASE64_BYTES = 96 * 1024 * 1024;
 // self-contained base64 unit that decodes cleanly on its own.
 const REMOTE_WRITE_FALLBACK_BASE64_CHUNK_SIZE = 4 * 1024 * 1024;
 const REMOTE_WRITE_FALLBACK_DECODED_CHUNK_SIZE = (REMOTE_WRITE_FALLBACK_BASE64_CHUNK_SIZE / 4) * 3;
-const REMOTE_READ_CHUNK_BYTES = REMOTE_WRITE_FALLBACK_DECODED_CHUNK_SIZE;
+// Keep each base64 response below provider-backed sandbox stdout limits.
+const REMOTE_READ_CHUNK_BYTES = 2 * 1024;
 
 function base64EncodedLength(byteLength: number): number {
   return Math.ceil(byteLength / 3) * 4;
