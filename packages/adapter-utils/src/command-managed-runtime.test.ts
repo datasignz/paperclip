@@ -464,7 +464,12 @@ describe("command managed runtime", () => {
     // Simulate the observed provider behavior: a successful exec response silently
     // returns no more than 4 KiB of stdout even though the command emits more.
     const { runner, calls } = makeSpawnRunner({ truncateStdoutBytes: 4 * 1024 });
-    const client = createCommandManagedRuntimeClient({ runner, commandCwd: "/", timeoutMs: 30_000 });
+    const client = createCommandManagedRuntimeClient({
+      runner,
+      commandCwd: "/",
+      timeoutMs: 30_000,
+      remoteReadChunkBytes: 2 * 1024,
+    });
     const bytes = await client.readFile(remotePath);
 
     expect(Buffer.from(bytes as ArrayBuffer).equals(payload)).toBe(true);
