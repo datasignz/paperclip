@@ -25,6 +25,7 @@ interface SpawnRunnerHandle {
 function makeSpawnRunner(options: {
   supportsSingleStreamStdinProgress?: boolean;
   maxStdoutBytes?: number;
+  truncateStdoutBytes?: number;
 } = {}): SpawnRunnerHandle {
   const calls: Array<{ command: string; args?: string[]; cwd?: string; stdin?: string }> = [];
   const runner: CommandManagedRuntimeRunner = {
@@ -66,17 +67,20 @@ function makeSpawnRunner(options: {
             });
             return;
           }
-          if (input.onLog && stdout.length > 0) {
-            const chunkSize = Math.max(1, Math.ceil(stdout.length / 4));
-            for (let offset = 0; offset < stdout.length; offset += chunkSize) {
-              await input.onLog("stdout", stdout.slice(offset, offset + chunkSize));
+          const returnedStdout = options.truncateStdoutBytes == null
+            ? stdout
+            : Buffer.from(stdout, "utf8").subarray(0, options.truncateStdoutBytes).toString("utf8");
+          if (input.onLog && returnedStdout.length > 0) {
+            const chunkSize = Math.max(1, Math.ceil(returnedStdout.length / 4));
+            for (let offset = 0; offset < returnedStdout.length; offset += chunkSize) {
+              await input.onLog("stdout", returnedStdout.slice(offset, offset + chunkSize));
             }
           }
           resolve({
             exitCode: code ?? 0,
             signal: null,
             timedOut: false,
-            stdout,
+            stdout: returnedStdout,
             stderr,
             pid: child.pid ?? null,
             startedAt,
@@ -448,6 +452,23 @@ describe("command managed runtime", () => {
     }
     expect(progress.every((entry) => entry.total === payload.length)).toBe(true);
     expect(progress.at(-1)?.done).toBe(payload.length);
+  });
+
+  it("keeps each downloaded archive chunk below provider stdout truncation limits", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-command-read-provider-cap-"));
+    cleanupDirs.push(rootDir);
+    const remotePath = path.join(rootDir, "workspace-download.tar");
+    const payload = Buffer.alloc(10 * 1024, 0x5a);
+    await writeFile(remotePath, payload);
+
+    // Simulate the observed provider behavior: a successful exec response silently
+    // returns no more than 4 KiB of stdout even though the command emits more.
+    const { runner, calls } = makeSpawnRunner({ truncateStdoutBytes: 4 * 1024 });
+    const client = createCommandManagedRuntimeClient({ runner, commandCwd: "/", timeoutMs: 30_000 });
+    const bytes = await client.readFile(remotePath);
+
+    expect(Buffer.from(bytes as ArrayBuffer).equals(payload)).toBe(true);
+    expect(calls.filter((call) => call.args?.join(" ").includes("dd if="))).toHaveLength(5);
   });
 
   it("includes stdout diagnostics when a managed runtime command fails", async () => {
