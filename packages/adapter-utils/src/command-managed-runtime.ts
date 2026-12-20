@@ -69,8 +69,8 @@ const REMOTE_WRITE_SINGLE_STREAM_MAX_BASE64_BYTES = 96 * 1024 * 1024;
 // self-contained base64 unit that decodes cleanly on its own.
 const REMOTE_WRITE_FALLBACK_BASE64_CHUNK_SIZE = 4 * 1024 * 1024;
 const REMOTE_WRITE_FALLBACK_DECODED_CHUNK_SIZE = (REMOTE_WRITE_FALLBACK_BASE64_CHUNK_SIZE / 4) * 3;
-// Keep each base64 response below provider-backed sandbox stdout limits.
-const REMOTE_READ_CHUNK_BYTES = 2 * 1024;
+const DEFAULT_REMOTE_READ_CHUNK_BYTES = REMOTE_WRITE_FALLBACK_DECODED_CHUNK_SIZE;
+const CLOUDFLARE_REMOTE_READ_CHUNK_BYTES = 2 * 1024;
 
 function base64EncodedLength(byteLength: number): number {
   return Math.ceil(byteLength / 3) * 4;
@@ -109,8 +109,12 @@ export function createCommandManagedRuntimeClient(input: {
   commandCwd: string;
   timeoutMs: number;
   shellCommand?: "bash" | "sh" | null;
+  remoteReadChunkBytes?: number;
 }): SandboxManagedRuntimeClient {
   const shellCommand = preferredShellForSandbox(input.shellCommand);
+  const remoteReadChunkBytes = Number.isSafeInteger(input.remoteReadChunkBytes) && (input.remoteReadChunkBytes ?? 0) > 0
+    ? input.remoteReadChunkBytes!
+    : DEFAULT_REMOTE_READ_CHUNK_BYTES;
   const runShell = async (
     script: string,
     opts: {
@@ -204,7 +208,7 @@ export function createCommandManagedRuntimeClient(input: {
       }
       for (let chunkIndex = 0; decodedSoFar < totalBytes; chunkIndex++) {
         const result = await runShell(
-          `dd if=${shellQuote(remotePath)} bs=${REMOTE_READ_CHUNK_BYTES} skip=${chunkIndex} count=1 2>/dev/null | base64`,
+          `dd if=${shellQuote(remotePath)} bs=${remoteReadChunkBytes} skip=${chunkIndex} count=1 2>/dev/null | base64`,
         );
         const chunk = Buffer.from(result.stdout.replace(/\s+/g, ""), "base64");
         if (chunk.byteLength === 0) break;
@@ -302,6 +306,7 @@ export async function prepareCommandManagedRuntime(input: {
     commandCwd,
     timeoutMs,
     shellCommand: input.spec.shellCommand,
+    remoteReadChunkBytes: input.spec.providerKey === "cloudflare" ? CLOUDFLARE_REMOTE_READ_CHUNK_BYTES : undefined,
   });
   const shellCommand = preferredShellForSandbox(input.spec.shellCommand);
 
