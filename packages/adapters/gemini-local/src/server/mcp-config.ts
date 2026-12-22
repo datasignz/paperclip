@@ -1,5 +1,4 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import type { AdapterRuntimeMcpServer } from "@paperclipai/adapter-utils";
 
@@ -77,11 +76,13 @@ export function buildPaperclipGeminiMcpSettings(
 
 export async function writePaperclipGeminiMcpSettings(
   servers: AdapterRuntimeMcpServer[],
+  baseDirectory: string,
 ): Promise<GeminiMcpSettingsArtifact> {
   const settings = buildPaperclipGeminiMcpSettings(servers);
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-gemini-mcp-"));
+  const directory = await fs.mkdtemp(path.join(baseDirectory, ".paperclip-gemini-mcp-"));
   const filePath = path.join(directory, "settings.json");
   try {
+    await fs.chmod(directory, 0o700);
     await fs.writeFile(filePath, JSON.stringify(settings), { encoding: "utf8", mode: 0o600 });
     await fs.chmod(filePath, 0o600);
     return { directory, filePath };

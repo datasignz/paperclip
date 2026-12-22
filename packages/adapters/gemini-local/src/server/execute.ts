@@ -355,7 +355,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     try {
       localSkillsDir = await buildGeminiSkillsDir(config);
       if (runtimeMcpServers.length > 0) {
-        const runtimeMcpSettings = await writePaperclipGeminiMcpSettings(runtimeMcpServers);
+        const runtimeMcpSettings = await writePaperclipGeminiMcpSettings(runtimeMcpServers, cwd);
         geminiMcpSettingsDir = runtimeMcpSettings.directory;
         geminiMcpSettingsPath = runtimeMcpSettings.filePath;
       }
@@ -622,7 +622,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
 
   const runAttempt = async (resumeSessionId: string | null) => {
     if (!executionTargetIsRemote && runtimeMcpServers.length > 0 && !geminiMcpSettingsPath) {
-      const runtimeMcpSettings = await writePaperclipGeminiMcpSettings(runtimeMcpServers);
+      const runtimeMcpSettings = await writePaperclipGeminiMcpSettings(runtimeMcpServers, cwd);
       geminiMcpSettingsDir = runtimeMcpSettings.directory;
       geminiMcpSettingsPath = runtimeMcpSettings.filePath;
       env.GEMINI_CLI_SYSTEM_SETTINGS_PATH = geminiMcpSettingsPath;
