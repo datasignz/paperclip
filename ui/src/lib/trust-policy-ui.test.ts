@@ -5,6 +5,7 @@ import {
   getLowTrustBoundary,
   getSingleLowTrustBoundaryTarget,
   isCeLowTrustBoundaryEditable,
+  setAllowedSecretBindingIds,
   setSingleLowTrustBoundaryTarget,
   summarizeLowTrustBoundaryTarget,
 } from "./trust-policy-ui";
@@ -93,6 +94,32 @@ describe("trust-policy-ui low-trust boundary helpers", () => {
     expect(isCeLowTrustBoundaryEditable(boundary)).toBe(false);
     expect(getSingleLowTrustBoundaryTarget(boundary)).toBeNull();
     expect(summarizeLowTrustBoundaryTarget(boundary)).toBe("2 boundaries");
+  });
+
+  it("updates allowed secret bindings without changing the low-trust issue boundary", () => {
+    const permissions = setAllowedSecretBindingIds(
+      {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustBoundary: {
+            mode: "low_trust_review",
+            companyId: "company-1",
+            issueIds: ["tre-25"],
+            allowedToolClasses: ["submission.write"],
+            allowedSecretBindingIds: ["old-binding"],
+          },
+        },
+      },
+      ["bridge-binding", "bridge-binding"],
+    );
+
+    expect(permissions.authorizationPolicy?.trustBoundary).toEqual({
+      mode: "low_trust_review",
+      companyId: "company-1",
+      issueIds: ["tre-25"],
+      allowedToolClasses: ["submission.write"],
+      allowedSecretBindingIds: ["bridge-binding"],
+    });
   });
 
   it("clears the CE boundary without removing non-scope fields", () => {
