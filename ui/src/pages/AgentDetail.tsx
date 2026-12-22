@@ -1922,6 +1922,8 @@ function ConfigurationTab({
         permissions={agent.permissions}
         disabled={updatePermissions.isPending}
         companyId={companyId}
+        agentId={agent.id}
+        environmentId={agent.defaultEnvironmentId}
         projectCandidates={(boundaryProjects ?? []).map((project) => ({
           id: project.id,
           label: project.name,
