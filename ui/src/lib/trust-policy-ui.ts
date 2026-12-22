@@ -170,6 +170,27 @@ export function lowTrustBoundaryHasScope(boundary: LowTrustBoundary | null | und
   return countBoundaryTargets(boundary) > 0;
 }
 
+export function setAllowedSecretBindingIds(
+  permissions: Partial<AgentPermissions> | null | undefined,
+  bindingIds: readonly string[],
+): Partial<AgentPermissions> {
+  const current = buildPermissionsForTrustPreset(permissions, LOW_TRUST_REVIEW_PRESET);
+  const currentPolicy = current.authorizationPolicy ?? {};
+  const boundary = currentPolicy.trustBoundary;
+  if (!boundary || boundary.mode !== LOW_TRUST_REVIEW_PRESET) return current;
+
+  return {
+    ...current,
+    authorizationPolicy: {
+      ...currentPolicy,
+      trustBoundary: {
+        ...boundary,
+        allowedSecretBindingIds: [...new Set(bindingIds)],
+      },
+    },
+  };
+}
+
 export function sourceTrustLabel(sourceTrust: SourceTrustMetadata | null | undefined) {
   if (!sourceTrust || sourceTrust.preset !== LOW_TRUST_REVIEW_PRESET) return null;
   if (sourceTrust.disposition === "promoted") return "Promoted from low-trust";
