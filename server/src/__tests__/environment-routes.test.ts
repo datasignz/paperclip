@@ -1812,7 +1812,7 @@ describe("environment routes", () => {
     mockValidatePluginSandboxProviderConfig.mockResolvedValue({
       normalizedConfig: {
         template: "base",
-        apiKey: "11111111-1111-1111-1111-111111111111",
+        apiKey: { type: "secret_ref", secretId: "11111111-1111-1111-1111-111111111111", version: "latest" },
         timeoutMs: 300000,
         reuseLease: true,
       },
@@ -1855,7 +1855,7 @@ describe("environment routes", () => {
         config: {
           provider: "secure-plugin",
           template: "base",
-          apiKey: "11111111-1111-1111-1111-111111111111",
+          apiKey: { type: "secret_ref", secretId: "11111111-1111-1111-1111-111111111111", version: "latest" },
           timeoutMs: 300000,
           reuseLease: true,
         },
