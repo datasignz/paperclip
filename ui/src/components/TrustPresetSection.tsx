@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import type { AgentPermissions, TrustPreset } from "@paperclipai/shared";
 import { Lock, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,6 +12,7 @@ import {
   getTrustPreset,
   isCeLowTrustBoundaryEditable,
   lowTrustBoundaryHasScope,
+  setAllowedSecretBindingIds,
   setSingleLowTrustBoundaryTarget,
   summarizeLowTrustBoundaryTarget,
   TRUST_PRESET_DESCRIPTIONS,
@@ -18,6 +20,7 @@ import {
   type LowTrustBoundaryTarget,
 } from "../lib/trust-policy-ui";
 import { cn } from "../lib/utils";
+import { secretsApi } from "../api/secrets";
 
 const inputClass =
   "w-full rounded-md border border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40";
@@ -55,6 +58,8 @@ export function TrustPresetSection({
   onChange,
   disabled,
   companyId,
+  agentId,
+  environmentId,
   projectCandidates = [],
   issueCandidates = [],
   candidatesLoading,
@@ -63,6 +68,8 @@ export function TrustPresetSection({
   onChange: (permissions: Partial<AgentPermissions>) => void;
   disabled?: boolean;
   companyId?: string | null;
+  agentId?: string | null;
+  environmentId?: string | null;
   projectCandidates?: LowTrustBoundaryCandidate[];
   issueCandidates?: LowTrustBoundaryCandidate[];
   candidatesLoading?: boolean;
@@ -76,6 +83,29 @@ export function TrustPresetSection({
   const hasScope = lowTrustBoundaryHasScope(boundary);
   const boundaryEditable = isCeLowTrustBoundaryEditable(boundary);
   const policy = permissions?.authorizationPolicy ?? null;
+  const secretBindings = useQuery({
+    queryKey: ["agent-low-trust-secret-bindings", companyId, agentId, environmentId],
+    queryFn: async () => {
+      if (!companyId) return [];
+      const secrets = await secretsApi.list(companyId);
+      const usages = await Promise.all(secrets.map((secret) => secretsApi.usage(secret.id)));
+      return usages.flatMap((usage, index) => {
+        const secret = secrets[index];
+        if (!secret) return [];
+        return usage.bindings
+          .filter((binding) =>
+            (binding.target.type === "agent" && binding.target.id === agentId) ||
+            (binding.target.type === "environment" && Boolean(environmentId) && binding.target.id === environmentId),
+          )
+          .map((binding) => ({
+            ...binding,
+            secretName: secret.name,
+            secretStatus: secret.status,
+          }));
+      });
+    },
+    enabled: lowTrust && Boolean(companyId && agentId),
+  });
   const managedPermissions = useMemo(
     () => buildPermissionsForTrustPreset(permissions, preset),
     [permissions, preset],
@@ -209,6 +239,65 @@ export function TrustPresetSection({
                   </p>
                 </div>
               )}
+              <div className="rounded-md border border-border/70 bg-background/70 p-3 text-foreground space-y-2">
+                <div>
+                  <p className="text-sm font-medium">Allowed secret bindings</p>
+                  <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                    Only bindings attached to this agent or its selected execution environment are listed. Secret values are never shown here.
+                  </p>
+                </div>
+                {secretBindings.isLoading ? (
+                  <p className="text-xs text-muted-foreground">Loading eligible bindings…</p>
+                ) : secretBindings.isError ? (
+                  <p role="alert" className="text-xs text-destructive">
+                    Could not load eligible bindings. Check board access to company secrets and retry.
+                  </p>
+                ) : secretBindings.data?.length ? (
+                  <div className="space-y-2">
+                    {secretBindings.data.map((binding) => {
+                      const selected = boundary?.allowedSecretBindingIds?.includes(binding.id) ?? false;
+                      const canSelect = binding.secretStatus === "active";
+                      return (
+                        <label key={binding.id} className="flex items-start gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            className="mt-0.5"
+                            checked={selected}
+                            disabled={disabled || (!canSelect && !selected)}
+                            onChange={(event) => {
+                              const current = boundary?.allowedSecretBindingIds ?? [];
+                              const next = event.target.checked
+                                ? [...current, binding.id]
+                                : current.filter((id) => id !== binding.id);
+                              onChange(setAllowedSecretBindingIds(permissions, next));
+                            }}
+                          />
+                          <span className="min-w-0">
+                            <span className="block">{binding.label || `${binding.secretName} · ${binding.configPath}`}</span>
+                            <span className="block text-xs text-muted-foreground">
+                              {binding.target.label} · {binding.configPath}
+                              {!canSelect ? " · inactive secret (can only be removed)" : ""}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    No bindings are attached to this agent or its selected execution environment.
+                  </p>
+                )}
+                {(() => {
+                  const visibleIds = new Set((secretBindings.data ?? []).map((binding) => binding.id));
+                  const preservedCount = (boundary?.allowedSecretBindingIds ?? []).filter((id) => !visibleIds.has(id)).length;
+                  return preservedCount > 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      {preservedCount} existing binding{preservedCount === 1 ? "" : "s"} outside this agent and environment are preserved.
+                    </p>
+                  ) : null;
+                })()}
+              </div>
               <p className="text-xs text-muted-foreground">
                 Want to set more than one containment boundary?{" "}
                 <a
