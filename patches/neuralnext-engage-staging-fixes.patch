@@ -1,0 +1,483 @@
+diff --git a/server/src/services/tool-access.ts b/server/src/services/tool-access.ts
+--- a/server/src/services/tool-access.ts
++++ b/server/src/services/tool-access.ts
+@@ -2326,4 +2326,4 @@
+   async function appProfileForConnection(
+-    dbClient: Pick<Db, "select" | "insert">,
++    dbClient: Pick<Db, "select" | "insert" | "delete">,
+     connection: typeof toolConnections.$inferSelect,
+   ) {
+@@ -2342,6 +2342,21 @@
+         status: "active",
+         defaultAction: "deny",
+         metadata: { source: "tool_connection_install", connectionId: connection.id },
+       }).returning();
+     }
++    // App Gallery profiles encode the user's action-by-action selection.
++    // Installing the connection must not add a connection-wide allow entry,
++    // which would override that selection and allow every catalog action.
++    const profileMetadata = profile.metadata as Record<string, unknown> | null;
++    if (profileMetadata?.source === "app_gallery_finish") {
++      await dbClient
++        .delete(toolProfileEntries)
++        .where(and(
++          eq(toolProfileEntries.companyId, connection.companyId),
++          eq(toolProfileEntries.profileId, profile.id),
++          eq(toolProfileEntries.selectorType, "connection"),
++          eq(toolProfileEntries.connectionId, connection.id),
++        ));
++      return profile;
++    }
+     const [existingEntry] = await dbClient
+diff --git a/server/src/__tests__/tool-access-service.test.ts b/server/src/__tests__/tool-access-service.test.ts
+--- a/server/src/__tests__/tool-access-service.test.ts
++++ b/server/src/__tests__/tool-access-service.test.ts
+@@ -4563,6 +4563,27 @@ describeEmbeddedPostgres("tool access service", () => {
+         expect.objectContaining({ selectorType: "catalog_entry", catalogEntryId: updateEntry.id, effect: "include" }),
+       ]),
+     );
++
++    await service.putConnectionInstalls(connect.connectionId, {
++      installs: [{ targetType: "agent", targetId: agent.id }],
++    }, { actorType: "user", actorId: "board" });
++    const installedProfileEntries = await db
++      .select()
++      .from(toolProfileEntries)
++      .where(eq(toolProfileEntries.profileId, finish.profile.id));
++    expect(installedProfileEntries).toHaveLength(2);
++    expect(installedProfileEntries).toEqual(
++      expect.arrayContaining([
++        expect.objectContaining({ selectorType: "catalog_entry", catalogEntryId: listEntry.id, effect: "include" }),
++        expect.objectContaining({ selectorType: "catalog_entry", catalogEntryId: updateEntry.id, effect: "include" }),
++      ]),
++    );
++    expect(installedProfileEntries).not.toEqual(
++      expect.arrayContaining([
++        expect.objectContaining({ selectorType: "connection", connectionId: connect.connectionId, effect: "include" }),
++      ]),
++    );
++
+     expect(finish.profileBindings).toEqual([
+       expect.objectContaining({ targetType: "agent", targetId: agent.id }),
+     ]);
+diff --git a/server/src/services/heartbeat.ts b/server/src/services/heartbeat.ts
+index 9276a9e..501e8a2 100644
+--- a/server/src/services/heartbeat.ts
++++ b/server/src/services/heartbeat.ts
+@@ -178,6 +178,12 @@ import {
+   WORKSPACE_WORKTREE_REQUIRES_PROJECT_MESSAGE,
+   WORKSPACE_WORKTREE_REQUIRES_PROJECT_REMEDIATION,
+ } from "./execution-workspace-policy.js";
++import {
++  PRIVATE_REPO_READ_TOKEN_ENV_KEY,
++  buildGitCloneEnv,
++  isTre25PrivateRepoCheckoutTarget,
++  stripPrivateRepoReadTokenBinding,
++} from "./private-repo-checkout-auth.js";
+ import {
+   instanceSettingsService,
+   resolveWorktreeRunExecutionActivation,
+@@ -1326,7 +1332,10 @@ function deriveRepoNameFromRepoUrl(repoUrl: string | null): string | null {
+ async function ensureManagedProjectWorkspace(input: {
+   companyId: string;
+   projectId: string;
++  issueIdentifier: string | null;
+   repoUrl: string | null;
++  repoRef: string | null;
++  privateRepoReadToken: string | null;
+ }): Promise<{ cwd: string; warning: string | null }> {
+   const cwd = resolveManagedProjectWorkspaceDir({
+     companyId: input.companyId,
+@@ -1363,8 +1372,22 @@ async function ensureManagedProjectWorkspace(input: {
+   }
+ 
+   try {
+-    await execFile("git", ["clone", input.repoUrl, cwd], {
+-      env: sanitizeRuntimeServiceBaseEnv(process.env),
++    const cloneArgs = ["clone"];
++    if (isTre25PrivateRepoCheckoutTarget({
++      issueIdentifier: input.issueIdentifier,
++      repoUrl: input.repoUrl,
++      repoRef: input.repoRef,
++    })) {
++      cloneArgs.push("--branch", input.repoRef!, "--single-branch");
++    }
++    cloneArgs.push(input.repoUrl, cwd);
++    await execFile("git", cloneArgs, {
++      env: buildGitCloneEnv(sanitizeRuntimeServiceBaseEnv(process.env), {
++        issueIdentifier: input.issueIdentifier,
++        repoUrl: input.repoUrl,
++        repoRef: input.repoRef,
++        readToken: input.privateRepoReadToken,
++      }),
+       timeout: MANAGED_WORKSPACE_GIT_CLONE_TIMEOUT_MS,
+     });
+     return { cwd, warning: null };
+@@ -7251,7 +7274,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {})
+     agent: typeof agents.$inferSelect,
+     context: Record<string, unknown>,
+     previousSessionParams: Record<string, unknown> | null,
+-    opts?: { useProjectWorkspace?: boolean | null },
++    opts?: { useProjectWorkspace?: boolean | null; privateRepoReadToken?: string | null },
+   ): Promise<ResolvedWorkspaceForRun> {
+     const issueId = readNonEmptyString(context.issueId) ?? readNonEmptyString(context.taskId);
+     const contextProjectId = readNonEmptyString(context.projectId);
+@@ -7259,6 +7282,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {})
+     const issueProjectRef = issueId
+       ? await db
+           .select({
++            identifier: issues.identifier,
+             projectId: issues.projectId,
+             projectWorkspaceId: issues.projectWorkspaceId,
+           })
+@@ -7316,7 +7340,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {})
+             const managedWorkspace = await ensureManagedProjectWorkspace({
+               companyId: agent.companyId,
+               projectId: workspaceProjectId ?? resolvedProjectId ?? workspace.projectId,
++              issueIdentifier: issueProjectRef?.identifier ?? null,
+               repoUrl: readNonEmptyString(workspace.repoUrl),
++              repoRef: readNonEmptyString(workspace.repoRef),
++              privateRepoReadToken: opts?.privateRepoReadToken ?? null,
+             });
+             projectCwd = managedWorkspace.cwd;
+             managedWorkspaceWarning = managedWorkspace.warning;
+@@ -7388,7 +7415,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {})
+       const managedWorkspace = await ensureManagedProjectWorkspace({
+         companyId: agent.companyId,
+         projectId: workspaceProjectId,
++        issueIdentifier: issueProjectRef?.identifier ?? null,
+         repoUrl: null,
++        repoRef: null,
++        privateRepoReadToken: null,
+       });
+       return {
+         cwd: managedWorkspace.cwd,
+@@ -12268,6 +12298,54 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {})
+       : selectedEnvironmentId
+         ? await environmentsSvc.getById(selectedEnvironmentId)
+         : null;
++    const issueIdentifier = issueRef?.identifier ?? null;
++    const selectedEnvironmentEnv = selectedEnvironmentForConfig?.envVars ?? null;
++    const runtimeEnvironmentEnv = stripPrivateRepoReadTokenBinding(selectedEnvironmentEnv);
++    const runtimeProjectEnv = stripPrivateRepoReadTokenBinding(projectContext?.env ?? null);
++    const runtimeRoutineEnv = stripPrivateRepoReadTokenBinding(routineEnvContext.env);
++    const runtimeExecutionRunConfig = {
++      ...executionRunConfig,
++      env: stripPrivateRepoReadTokenBinding(executionRunConfig.env),
++    };
++    let privateRepoReadToken: string | null = null;
++    if (issueIdentifier === "TRE-25" && requestedExecutionWorkspaceMode === "isolated_workspace") {
++      if (!selectedEnvironmentForConfig) {
++        throw new Error("TRE-25 private repository checkout requires a selected staging environment.");
++      }
++      const tokenBinding = parseObject(selectedEnvironmentEnv)[PRIVATE_REPO_READ_TOKEN_ENV_KEY];
++      const parsedTokenBinding = envBindingSchema.safeParse(tokenBinding);
++      if (
++        tokenBinding === undefined
++        || !parsedTokenBinding.success
++        || typeof parsedTokenBinding.data !== "object"
++        || parsedTokenBinding.data.type !== "secret_ref"
++      ) {
++        throw new Error(
++          `TRE-25 private repository checkout requires ${PRIVATE_REPO_READ_TOKEN_ENV_KEY} to be a company secret reference on the selected staging environment.`,
++        );
++      }
++      const lowTrustAllowedBindingIds = trustPreset?.kind === "low_trust_review"
++        ? trustPreset.boundary.allowedSecretBindingIds ?? []
++        : undefined;
++      const resolvedCheckoutEnv = await secretsSvc.resolveEnvBindings(
++        agent.companyId,
++        { [PRIVATE_REPO_READ_TOKEN_ENV_KEY]: tokenBinding },
++        {
++          consumerType: "environment",
++          consumerId: selectedEnvironmentForConfig.id,
++          actorType: "agent",
++          actorId: agent.id,
++          responsibleUserId: responsibleUserId ?? null,
++          issueId,
++          heartbeatRunId: run.id,
++          ...(lowTrustAllowedBindingIds !== undefined ? { allowedBindingIds: lowTrustAllowedBindingIds } : {}),
++        },
++      );
++      privateRepoReadToken = readNonEmptyString(resolvedCheckoutEnv.env[PRIVATE_REPO_READ_TOKEN_ENV_KEY]);
++      if (!privateRepoReadToken) {
++        throw new Error("TRE-25 private repository read token binding resolved to an empty value.");
++      }
++    }
+     const runScopedMentionedSkillKeys = await resolveRunScopedMentionedSkillKeys({
+       db,
+       companyId: agent.companyId,
+@@ -12285,13 +12363,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {})
+       issueId,
+       heartbeatRunId: run.id,
+       environmentId: selectedEnvironmentForConfig?.id ?? null,
+-      environmentEnv: selectedEnvironmentForConfig?.envVars ?? null,
++      environmentEnv: runtimeEnvironmentEnv,
+       projectId: projectContext?.id ?? null,
+       routineId: routineEnvContext.routineId,
+       responsibleUserId,
+-      executionRunConfig,
+-      projectEnv: projectContext?.env ?? null,
+-      routineEnv: routineEnvContext.env,
++      executionRunConfig: runtimeExecutionRunConfig,
++      projectEnv: runtimeProjectEnv,
++      routineEnv: runtimeRoutineEnv,
+       secretsSvc,
+       trustPreset,
+       requiredScopedEnvBinding: pushCapabilityPreflightRequired
+@@ -12370,9 +12448,9 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {})
+           : null,
+         executionPolicy,
+       },
+-      environmentEnv: selectedEnvironmentForConfig?.envVars ?? null,
+-      projectEnv: projectContext?.env ?? null,
+-      routineEnv: routineEnvContext.env,
++      environmentEnv: runtimeEnvironmentEnv,
++      projectEnv: runtimeProjectEnv,
++      routineEnv: runtimeRoutineEnv,
+       secretManifest,
+       runtimeSkills: runtimeSkillEntries,
+       agentConfigRevision: latestAgentConfigRevision
+@@ -12435,7 +12513,10 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {})
+           agent,
+           context,
+           previousSessionParams,
+-          { useProjectWorkspace: requestedExecutionWorkspaceMode !== "agent_default" },
++          {
++            useProjectWorkspace: requestedExecutionWorkspaceMode !== "agent_default",
++            privateRepoReadToken,
++          },
+         ),
+     });
+     const hostExecutionWorkspaceConfig = stripHostWorkspaceProvisionForLowTrustSandbox({
+diff --git a/packages/skills-catalog/generated/catalog.json b/packages/skills-catalog/generated/catalog.json
+index c8996da..61dcdb7 100644
+--- a/packages/skills-catalog/generated/catalog.json
++++ b/packages/skills-catalog/generated/catalog.json
+@@ -2,7 +2,7 @@
+   "schemaVersion": 1,
+   "packageName": "@paperclipai/skills-catalog",
+   "packageVersion": "0.3.1",
+-  "generatedAt": "2026-07-15T22:20:53.895Z",
++  "generatedAt": "2026-12-24T21:42:56.508Z",
+   "skills": [
+     {
+       "id": "paperclipai:bundled:docs:doc-maintenance",
+@@ -415,6 +415,42 @@
+       ],
+       "contentHash": "sha256:eabb2c9f7b5e1a27ebb1e05a711d61433a266478154cd671a685e99e67aadea2"
+     },
++    {
++      "id": "paperclipai:optional:content:neuralnext-media-engine",
++      "key": "paperclipai/optional/content/neuralnext-media-engine",
++      "kind": "optional",
++      "category": "content",
++      "slug": "neuralnext-media-engine",
++      "name": "neuralnext-media-engine",
++      "description": "Generate and verify still images and short videos through NeuralNext Media Engine, using Gemini as the primary provider and ComfyUI as the image fallback.",
++      "path": "catalog/optional/content/neuralnext-media-engine",
++      "entrypoint": "SKILL.md",
++      "trustLevel": "markdown_only",
++      "compatibility": "compatible",
++      "defaultInstall": false,
++      "recommendedForRoles": [
++        "designer",
++        "creative-director",
++        "social-media",
++        "marketer"
++      ],
++      "requires": [],
++      "tags": [
++        "media",
++        "image-generation",
++        "video-generation",
++        "neuralnext"
++      ],
++      "files": [
++        {
++          "path": "SKILL.md",
++          "kind": "skill",
++          "sizeBytes": 3232,
++          "sha256": "ddc1224973405d1d22c83dfcebfc51d7040c11763aa21ab5f38f285447d90169"
++        }
++      ],
++      "contentHash": "sha256:1f8b8ed4e256657dd4da9404716e8aa85e2a8d9015b35b6f1f2045c081233a57"
++    },
+     {
+       "id": "paperclipai:optional:content:release-announcement",
+       "key": "paperclipai/optional/content/release-announcement",
+diff --git a/server/src/services/private-repo-checkout-auth.ts b/server/src/services/private-repo-checkout-auth.ts
+new file mode 100644
+index e69de29..af4fea9 100644
+--- /dev/null
++++ b/server/src/services/private-repo-checkout-auth.ts
+@@ -0,0 +1,54 @@
++export const PRIVATE_REPO_READ_TOKEN_ENV_KEY = "PAPERCLIP_GITHUB_REPO_READ_TOKEN";
++
++const TRE25_REPOSITORY_PATH = "/datasignz/neuralnext-engage-tre25-staging";
++const TRE25_REPOSITORY_REF = "tre-25-staging";
++
++export function stripPrivateRepoReadTokenBinding(value: unknown): Record<string, unknown> {
++  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
++  return Object.fromEntries(
++    Object.entries(value as Record<string, unknown>).filter(([key]) => key !== PRIVATE_REPO_READ_TOKEN_ENV_KEY),
++  );
++}
++
++export function isTre25PrivateRepoCheckoutTarget(input: {
++  issueIdentifier: string | null | undefined;
++  repoUrl: string | null | undefined;
++  repoRef: string | null | undefined;
++}): boolean {
++  if (input.issueIdentifier !== "TRE-25" || input.repoRef !== TRE25_REPOSITORY_REF) return false;
++  if (!input.repoUrl) return false;
++
++  try {
++    const url = new URL(input.repoUrl);
++    if (url.protocol !== "https:" || url.hostname.toLowerCase() !== "github.com") return false;
++    if (url.username || url.password || url.search || url.hash) return false;
++    const repositoryPath = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
++    return repositoryPath === TRE25_REPOSITORY_PATH;
++  } catch {
++    return false;
++  }
++}
++
++export function buildGitCloneEnv(
++  baseEnv: Record<string, string | undefined>,
++  input: {
++    issueIdentifier: string | null | undefined;
++    repoUrl: string | null | undefined;
++    repoRef: string | null | undefined;
++    readToken: string | null | undefined;
++  },
++): Record<string, string | undefined> {
++  const env = { ...baseEnv };
++  if (!isTre25PrivateRepoCheckoutTarget(input) || !input.readToken?.trim()) return env;
++
++  const authorization = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${input.readToken.trim()}`, "utf8").toString("base64")}`;
++  const repoPath = "https://github.com/datasignz/neuralnext-engage-tre25-staging";
++  env.GIT_CONFIG_COUNT = "2";
++  env.GIT_CONFIG_KEY_0 = `http.${repoPath}/.extraheader`;
++  env.GIT_CONFIG_VALUE_0 = authorization;
++  env.GIT_CONFIG_KEY_1 = `http.${repoPath}.git/.extraheader`;
++  env.GIT_CONFIG_VALUE_1 = authorization;
++  env.GIT_TERMINAL_PROMPT = "0";
++  env.GCM_INTERACTIVE = "never";
++  return env;
++}
+diff --git a/server/src/services/private-repo-checkout-auth.test.ts b/server/src/services/private-repo-checkout-auth.test.ts
+new file mode 100644
+index e69de29..8789589 100644
+--- /dev/null
++++ b/server/src/services/private-repo-checkout-auth.test.ts
+@@ -0,0 +1,57 @@
++import { describe, expect, it } from "vitest";
++import {
++  PRIVATE_REPO_READ_TOKEN_ENV_KEY,
++  buildGitCloneEnv,
++  isTre25PrivateRepoCheckoutTarget,
++  stripPrivateRepoReadTokenBinding,
++} from "./private-repo-checkout-auth.js";
++
++const target = {
++  issueIdentifier: "TRE-25",
++  repoUrl: "https://github.com/datasignz/neuralnext-engage-tre25-staging.git",
++  repoRef: "tre-25-staging",
++};
++
++describe("private repo checkout auth", () => {
++  it("recognizes only TRE-25 on the exact private repository and branch", () => {
++    expect(isTre25PrivateRepoCheckoutTarget(target)).toBe(true);
++    expect(isTre25PrivateRepoCheckoutTarget({ ...target, issueIdentifier: "TRE-26" })).toBe(false);
++    expect(isTre25PrivateRepoCheckoutTarget({ ...target, repoRef: "main" })).toBe(false);
++    expect(isTre25PrivateRepoCheckoutTarget({ ...target, repoUrl: "https://github.com/datasignz/other-repo.git" })).toBe(false);
++    expect(isTre25PrivateRepoCheckoutTarget({ ...target, repoUrl: "https://user:token@github.com/datasignz/neuralnext-engage-tre25-staging.git" })).toBe(false);
++    expect(isTre25PrivateRepoCheckoutTarget({ ...target, repoUrl: "http://github.com/datasignz/neuralnext-engage-tre25-staging.git" })).toBe(false);
++  });
++
++  it("adds the read-only authorization header only to the exact clone process environment", () => {
++    const token = "github_pat_test_only";
++    const env = buildGitCloneEnv({ PATH: "git-path" }, { ...target, readToken: token });
++    const expectedHeader = `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`;
++
++    expect(env.GIT_CONFIG_COUNT).toBe("2");
++    expect(env.GIT_CONFIG_VALUE_0).toBe(expectedHeader);
++    expect(env.GIT_CONFIG_VALUE_1).toBe(expectedHeader);
++    expect(env.GIT_TERMINAL_PROMPT).toBe("0");
++    expect(env.PAPERCLIP_GITHUB_REPO_READ_TOKEN).toBeUndefined();
++  });
++
++  it("does not add GitHub credentials for any other issue, repository, branch, or missing token", () => {
++    const withoutToken = buildGitCloneEnv({ PATH: "git-path" }, { ...target, readToken: null });
++    const anotherIssue = buildGitCloneEnv({ PATH: "git-path" }, { ...target, issueIdentifier: "TRE-26", readToken: "token" });
++    const anotherRepo = buildGitCloneEnv({ PATH: "git-path" }, { ...target, repoUrl: "https://github.com/datasignz/other-repo.git", readToken: "token" });
++
++    expect(withoutToken.GIT_CONFIG_COUNT).toBeUndefined();
++    expect(anotherIssue.GIT_CONFIG_COUNT).toBeUndefined();
++    expect(anotherRepo.GIT_CONFIG_COUNT).toBeUndefined();
++  });
++
++  it("removes the checkout token binding from runtime environment configuration", () => {
++    const sanitized = stripPrivateRepoReadTokenBinding({
++      GEMINI_API_KEY: { type: "secret_ref", secretId: "gemini-secret" },
++      [PRIVATE_REPO_READ_TOKEN_ENV_KEY]: { type: "secret_ref", secretId: "repo-read-secret" },
++    });
++
++    expect(sanitized).toEqual({
++      GEMINI_API_KEY: { type: "secret_ref", secretId: "gemini-secret" },
++    });
++  });
++});
+diff --git a/packages/skills-catalog/catalog/optional/content/neuralnext-media-engine/SKILL.md b/packages/skills-catalog/catalog/optional/content/neuralnext-media-engine/SKILL.md
+new file mode 100644
+index e69de29..6188c0f 100644
+--- /dev/null
++++ b/packages/skills-catalog/catalog/optional/content/neuralnext-media-engine/SKILL.md
+@@ -0,0 +1,45 @@
++---
++name: neuralnext-media-engine
++description: Generate and verify still images and short videos through NeuralNext Media Engine, using Gemini as the primary provider and ComfyUI as the image fallback.
++key: paperclipai/optional/content/neuralnext-media-engine
++recommendedForRoles:
++  - designer
++  - creative-director
++  - social-media
++  - marketer
++tags:
++  - media
++  - image-generation
++  - video-generation
++  - neuralnext
++---
++
++# NeuralNext Media Engine
++
++Use the connected NeuralNext Media Engine MCP actions to generate campaign assets. Treat job status and returned asset metadata as the source of truth. Do not claim a generation succeeded until the matching result action returns a completed asset.
++
++## Before generating
++
++- Read the assigned task, client brief, approved brand facts, visual direction, platform, and aspect ratio.
++- Keep prompts grounded in approved facts. Do not invent claims, testimonials, products, people, or brand details.
++- Generate only assets requested by the assigned task. Record the task ID, job ID, provider outcome, duration, resolution, and returned asset ID or URL in the task.
++- Do not submit, approve, reject, publish, or schedule content unless a separate task and the agent's authorized action explicitly require it. Human approval remains required.
++
++## Still images
++
++1. Call `neuralnext_generate_image` with a clear visual prompt. Set `aspect_ratio` to a supported ratio when the platform needs one. `use_comfy_fallback` defaults to `true`; keep it enabled unless the task explicitly requires Gemini-only output.
++2. Save the returned `job_id` and poll `neuralnext_get_image_job` until the job reaches a terminal state. Do not repeatedly start new jobs to work around a pending job.
++3. For a completed job, call `neuralnext_get_image_result` with that same `job_id`. Report the returned asset URL and metadata. If the job fails, record the error and stop for review.
++
++## Videos
++
++1. Call `neuralnext_generate_video` with the current Paperclip task ID and a concise scene prompt. The service uses Gemini for video. Set `duration_seconds` from 3 to 6, `resolution` to `720p`, and `aspect_ratio` to `9:16` or `16:9` as appropriate. A completed image may be passed with `reference_asset_id` when the task asks to animate it.
++2. Save the returned `job_id` and poll `neuralnext_get_video_job` until it reaches a terminal state.
++3. For a completed job, call `neuralnext_get_video_result` with that same `job_id`. Report the returned MP4 URL and metadata, including actual duration and resolution. If the job fails, record the error and stop; do not automatically retry a paid request.
++
++## Limits and failure handling
++
++- The Media Engine enforces a hard limit of four video generations per local day. There is no rolling monthly cap configured. Never attempt to bypass the daily limit.
++- Do not claim that ComfyUI was used for a video. ComfyUI is an available fallback for still-image generation only.
++- If an action is unavailable, authentication fails, a job errors, or a result is missing, report the exact non-secret error and leave the task open or blocked for a human to resolve.
++- Never include API keys, passwords, bridge tokens, or other secret values in prompts, comments, logs, or task output.
+
